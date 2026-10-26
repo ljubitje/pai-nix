@@ -36,7 +36,7 @@ WHY THIS SHAPE (Klemen, 2026-10-07)
   in a format shell can read exactly. The local-only guarantee belongs to the network room (ISA
   Step 7c). Kept because they are static and cheap: a base_url that is not an Anthropic host;
   Bedrock/Vertex/Foundry routing off on the local target; under local-only NONESSENTIAL_TRAFFIC
-  on, WebFetch off and claude.ai MCP off.
+  on and claude.ai MCP off; WebFetch stays on (Klemen, 2026-10-26).
 
 FAIL-CLOSED
   - Absent file (ENOENT, and no link to nothing on the path) is anthropic-only; any other read
@@ -553,9 +553,9 @@ index 0000000..9418310
 +  env[APPLIED_MARKER] = "1";
 +  if (cfg.mode === "local-only") {
 +    env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-+    // WebFetch asks api.anthropic.com about every domain before fetching (review 1); off under
-+    // local-only until Klemen decides between this and skipWebFetchPreflight.
-+    env.CLAUDE_CODE_DISABLE_WEB_FETCH = "1";
++    // WebFetch stays ON under local-only (Klemen, 2026-10-26: that functionality is still to be
++    // built). It asks api.anthropic.com about each domain first (review 1); skipWebFetchPreflight
++    // is the setting to reach for if that preflight must not happen.
 +    env.ENABLE_CLAUDEAI_MCP_SERVERS = "false";
 +  }
 +  return env;

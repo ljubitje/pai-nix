@@ -112,7 +112,7 @@ test("local env points claude at the server, sets a credential, drops the API ke
 test("local-only adds the static privacy switches", () => {
   const env = localEnv({}, resolveProviderConfig({ ...LOCAL, mode: "local-only" }));
   expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
-  expect(env.CLAUDE_CODE_DISABLE_WEB_FETCH).toBe("1");
+  expect(env.CLAUDE_CODE_DISABLE_WEB_FETCH).toBeUndefined();
   expect(env.ENABLE_CLAUDEAI_MCP_SERVERS).toBe("false");
 });
 

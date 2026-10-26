@@ -106,7 +106,7 @@ token_env=MY_SERVER_TOKEN       # optional; the env var holding the server's key
 |---|---|
 | no file, or `anthropic-only` | the upstream path: the real `claude` runs unchanged (~10 ms of wrapper per exec, no bun) |
 | `local-with-fallback` | every `claude` goes to the local server while it answers; if it does not, that `claude` runs on Anthropic with a notice. `Inference.ts` retries a failed local call once on Anthropic. |
-| `local-only` | always local, never Anthropic, even when the server is down; WebFetch, claude.ai MCP and nonessential traffic are off |
+| `local-only` | always local, never Anthropic, even when the server is down; claude.ai MCP and nonessential traffic are off; WebFetch stays on (it still asks Anthropic about each domain first) |
 
 How it works: the lifeos-nix `claude` (`pkgs/tools/misc/claude-code/claude-gate.sh`) reads `inference.conf` once, in shell, from the account's passwd home, before every exec of the real binary, so the launcher, Pulse, hooks, skills and a bare `claude` all pass through it. Local modes hand the text to `InferenceProvider.ts`, which sets the env (server URL, model names per tier, a credential). Anything it cannot read exactly (unknown key, typo, repeated key, unreadable file, a `token_env` that is not set) refuses instead of guessing. Edit the file and the next `claude` follows it; `LIFEOS_GATE=off` bypasses the gate, except where the file says `local-only`.
 
