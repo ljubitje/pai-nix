@@ -2,8 +2,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  ANTHROPIC_ONLY, anthropicEnv, decide, envDiffShell, localEnv, localModelFor,
-  loadProviderConfig, parseConf, resolveProviderConfig, tierOf, type ProviderConfig,
+  ANTHROPIC_ONLY, anthropicEnv, AutoModelError, decide, envDiffShell, localEnv, localModelFor,
+  loadProviderConfig, parseConf, pickAutoModel, resolveProviderConfig, tierOf, withAutoModel, type ProviderConfig,
 } from "./InferenceProvider";
 
 // Runs inside a materialised payload (see run.sh). HOME/.claude IS that payload. The gate's
@@ -169,16 +169,76 @@ test("decide: invalid config refuses", async () => {
   expect(d.action).toBe("refuse");
 });
 
+// ── model=auto (f-inference-model-auto) ──────────────────────────────────────────
+
+test("pickAutoModel: exactly one plain id, everything else refused with a reason", () => {
+  const u = "http://h:1";
+  expect(pickAutoModel({ data: [{ id: "mistral-5-nano" }] }, u)).toBe("mistral-5-nano");
+  expect(pickAutoModel({ data: [{ id: "a/b:c" }, { id: "a/b:c" }] }, u)).toBe("a/b:c"); // duplicates are one model
+  const refused = (body: unknown) => {
+    try { pickAutoModel(body, u); } catch (e) { return e instanceof AutoModelError ? e.message : "wrong error"; }
+    return "accepted";
+  };
+  expect(refused({ data: [] })).toMatch(/no model/);
+  expect(refused({ data: [{ id: "glm" }, { id: "nano" }] })).toMatch(/2 models \(glm, nano\)/);
+  expect(refused({ object: "list" })).toMatch(/no model list/);
+  expect(refused(null)).toMatch(/no model list/);
+  for (const id of ["", "a b", "x$(id)", "-flag", "a\nb", 7, null]) expect(refused({ data: [{ id }] })).toMatch(/plain model name/);
+});
+
+test("model=auto parses, and withAutoModel fills only the auto tiers", () => {
+  const cfg = parseConf("mode=local-only\nbase_url=http://127.0.0.1:9\nmodel=auto\nmodel_haiku=small-local\n");
+  expect(cfg.local!.models).toEqual({ fable: "auto", opus: "auto", sonnet: "auto", haiku: "small-local" });
+  expect(withAutoModel(cfg, "nano").local!.models).toEqual({ fable: "nano", opus: "nano", sonnet: "nano", haiku: "small-local" });
+});
+
+const autoCfg = (mode: string) => () =>
+  resolveProviderConfig({ mode, local: { base_url: "http://127.0.0.1:9/", model: "auto" } }) as ProviderConfig;
+const served = (id: string) => async (c: ProviderConfig) => withAutoModel(c, id);
+const failing = (why: string) => async (): Promise<ProviderConfig> => { throw new AutoModelError(`fake ${why}`); };
+
+test.each([
+  // mode, hint, health, resolve, want
+  ["local-only", undefined, "down", "ok", "local"],
+  ["local-only", undefined, "down", "down", "refuse"],      // local-only never fails over
+  ["local-only", undefined, "up", "config", "refuse"],
+  ["local-with-fallback", undefined, "up", "ok", "local"],
+  ["local-with-fallback", undefined, "up", "down", "refuse"],    // auto never becomes Anthropic (Klemen 2026-12-22)
+  ["local-with-fallback", undefined, "up", "config", "refuse"],  // a misconfigured server is not "down"
+  ["local-with-fallback", "local", "up", "down", "refuse"],      // an explicit local spawn never fails over
+  ["local-with-fallback", "anthropic", "up", "config", "anthropic"], // the Anthropic leg never asks
+] as const)("decide auto %s hint=%s health=%s resolve=%s → %s", async (mode, hint, health, how, want) => {
+  const resolve = how === "ok" ? served("mistral-5-nano") : failing(how);
+  const d = await decide(hint ? { LIFEOS_INFERENCE_TARGET: hint } : {}, autoCfg(mode), health === "up" ? up : down, resolve);
+  const got = d.action === "refuse" ? "refuse" : d.env.ANTHROPIC_BASE_URL ? "local" : "anthropic";
+  expect(got).toBe(want);
+  if (got === "local" && d.action === "exec") {
+    for (const k of ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]) {
+      expect(d.env[k]).toBe("mistral-5-nano");
+    }
+  }
+  if (d.action === "refuse") expect(d.reason).toMatch(/^model=auto: fake/);
+});
+
+test("decide: an explicit model name never asks the server for its models", async () => {
+  let asked = 0;
+  const resolve = async (c: ProviderConfig) => { asked++; return (await import("./InferenceProvider")).resolveAutoModels(c, {}); };
+  const d = await decide({}, cfgOf("local-only"), down, resolve);
+  expect(d.action === "exec" && d.env.ANTHROPIC_MODEL).toBe("big-local");
+  expect(asked).toBe(1); // called, and resolveAutoModels returned the config untouched (no fetch: port 9 is closed)
+});
+
 // ── the real gate script, end to end ─────────────────────────────────────────────
 
 let server: ReturnType<typeof Bun.serve> | undefined;
 let port = 0;
 let modelsStatus = 200;   // what an "up" server answers on /v1/models
+let modelsBody: unknown = { data: [{ id: "big-local" }] };
 const serve = () => Bun.serve({
   port,
   fetch: (req) =>
     new URL(req.url).pathname === "/v1/models"
-      ? (modelsStatus === 200 ? Response.json({ data: [{ id: "big-local" }] }) : new Response("", { status: modelsStatus }))
+      ? (modelsStatus === 200 ? Response.json(modelsBody) : new Response("", { status: modelsStatus }))
       : new Response("nope", { status: 404 }),
 });
 beforeAll(() => { server = serve(); port = server.port; });
@@ -372,6 +432,55 @@ test("gate: a server that answers /v1/models with 404 or 401 is up (the contract
   modelsStatus = 200;
 });
 
+const autoConf = (mode: string) => `mode=${mode}\nbase_url=${base()}\nmodel=auto\n`;
+
+test("gate: model=auto takes the model the server lists, for every tier", async () => {
+  conf(autoConf("local-only"));
+  modelsBody = { data: [{ id: "mistral-5-nano" }] };
+  try {
+    const r = await claude();
+    expect(r.code).toBe(0);
+    expect(r.spawns[0].env.ANTHROPIC_MODEL).toBe("mistral-5-nano");
+    // The fake claude records ANTHROPIC_* only; CLAUDE_CODE_SUBAGENT_MODEL is covered by the decide table.
+    expect(r.spawns[0].env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("mistral-5-nano");
+    expect(r.spawns[0].env.ANTHROPIC_SMALL_FAST_MODEL).toBe("mistral-5-nano");
+  } finally {
+    modelsBody = { data: [{ id: "big-local" }] };
+  }
+});
+
+test("gate: model=auto refuses two models, a 401, and (local-only) a down server; real claude never runs", async () => {
+  conf(autoConf("local-only"));
+  modelsBody = { data: [{ id: "glm" }, { id: "nano" }] };
+  try {
+    const two = await claude();
+    expect(two.code).toBe(3);
+    expect(two.stderr).toMatch(/2 models \(glm, nano\)/);
+    expect(two.spawns.length).toBe(0);
+  } finally {
+    modelsBody = { data: [{ id: "big-local" }] };
+  }
+  modelsStatus = 401;
+  const unauth = await claude();
+  modelsStatus = 200;
+  expect(unauth.code).toBe(3);
+  expect(unauth.stderr).toMatch(/returned 401/);
+  await setUp(false);
+  const gone = await claude();
+  await setUp(true);
+  expect(gone.code).toBe(3);
+  expect(gone.spawns.length).toBe(0);
+});
+
+test("gate: model=auto, fallback mode, server down → the mode's own health fallback, unchanged by auto", async () => {
+  conf(autoConf("local-with-fallback"));
+  await setUp(false);
+  const r = await claude();
+  await setUp(true);
+  expect(r.spawns[0].env.ANTHROPIC_BASE_URL).toBeUndefined();
+  expect(r.events).toEqual(["fallback"]);
+});
+
 test("gate: a down server is probed once per cache window, not once per exec", async () => {
   conf(localConf("local-with-fallback"));
   const runtime = join(HOME, "runtime");
@@ -548,6 +657,71 @@ test("inference, local healthy: answers locally, no false downgrade", async () =
   expect(r.executedModel).toBe("big-local");
   expect(r.modelDowngraded).toBe(false);
   expect(spawns().length).toBe(1);
+});
+
+test("inference, model=auto: asks the server, runs on its model", async () => {
+  conf(`mode=local-with-fallback\nbase_url=${base()}\nmodel=auto\n`);
+  process.env.FAKE_LOCAL_FAIL = "0";
+  modelsBody = { data: [{ id: "mistral-5-nano" }] };
+  try {
+    const r = await infer();
+    expect(r.provider).toBe("local");
+    expect(r.executedModel).toBe("mistral-5-nano");
+    expect(spawns().length).toBe(1);
+    expect(spawns()[0].env.ANTHROPIC_MODEL).toBe("mistral-5-nano");
+  } finally {
+    modelsBody = { data: [{ id: "big-local" }] };
+  }
+});
+
+test("inference, model=auto, fallback mode, server down: error, zero spawns, never Anthropic", async () => {
+  conf(`mode=local-with-fallback\nbase_url=${base()}\nmodel=auto\n`);
+  await setUp(false);
+  const r = await infer();
+  await setUp(true);
+  expect(r.success).toBe(false);
+  expect(r.error).toMatch(/model=auto: .*not answering/);
+  expect(spawns().length).toBe(0);
+  expect(events()).toEqual(["auto-unresolved"]);
+});
+
+test("model cache: a fresh hit is used, a future timestamp or a bad id is not, failures are not cached", async () => {
+  const { resolveAutoModels } = await import("./InferenceProvider");
+  const runtime = join(HOME, "runtime-auto");
+  mkdirSync(runtime, { recursive: true });
+  const env = { XDG_RUNTIME_DIR: runtime };
+  const cfg = resolveProviderConfig({ mode: "local-only", local: { base_url: base(), model: "auto" } });
+  const file = join(runtime, `lifeos-inference-model-${Bun.hash(cfg.local!.baseUrl).toString(16)}.json`);
+  const model = async () => (await resolveAutoModels(cfg, env)).local!.models.opus;
+  rmSync(file, { force: true });
+  expect(await model()).toBe("big-local");                                   // fetched, then cached
+  modelsBody = { data: [{ id: "other" }] };
+  try {
+    expect(await model()).toBe("big-local");                                 // cache hit within the window
+    writeFileSync(file, JSON.stringify({ id: "pinned", ts: Date.now() + 3_600_000 }));
+    expect(await model()).toBe("other");                                     // future ts ignored
+    writeFileSync(file, JSON.stringify({ id: "x $(id)", ts: Date.now() }));
+    expect(await model()).toBe("other");                                     // bad cached id ignored
+    rmSync(file, { force: true });
+    modelsBody = { data: [{ id: "a" }, { id: "b" }] };
+    await expect(model()).rejects.toThrow(/2 models/);
+    expect(existsSync(file)).toBe(false);                                    // failure not cached
+  } finally {
+    modelsBody = { data: [{ id: "big-local" }] };
+  }
+});
+
+test("inference, model=auto on a server with two models: error, zero spawns, no fallback", async () => {
+  conf(`mode=local-with-fallback\nbase_url=${base()}\nmodel=auto\n`);
+  modelsBody = { data: [{ id: "glm" }, { id: "nano" }] };
+  try {
+    const r = await infer();
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/model=auto: .*2 models/);
+    expect(spawns().length).toBe(0);
+  } finally {
+    modelsBody = { data: [{ id: "big-local" }] };
+  }
 });
 
 test("inference, local fails: one Anthropic retry, every local variable and credential gone", async () => {

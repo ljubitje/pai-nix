@@ -1,0 +1,226 @@
+lifeos-nix patch f-inference-model-auto — `model=auto`: run on whatever the local server serves
+
+PROBLEM
+  inference.conf names the local model (`model=glm-5.3-flash`). When the server behind
+  base_url switches models (2026-12-22: GLM-5.3-Flash on iskra0:8002 replaced by a Mistral 5
+  Nano router), every session, subagent and Inference.ts call fails with
+  "The model `glm-5.3-flash` does not exist. Valid aliases: mistral-5-nano." until the file
+  is edited by hand — and sessions already running keep the old name in their env.
+
+FIX
+  `model=auto` (also per tier: `model_haiku=auto`) means: the one model the server lists at
+  GET {base_url}/v1/models. Resolved where the provider is decided:
+    - the gate (decide): on every local branch, before localEnv; the 30 s cache in
+      $XDG_RUNTIME_DIR keeps it to one request per window;
+    - Inference.ts: before the local leg, so `--model` carries the resolved id, and the
+      spawned claude's own gate resolves the same id from the cache.
+  Explicit names are untouched and never ask the server.
+
+FAIL-CLOSED (Klemen 2026-12-22: auto must never become a way to Anthropic)
+  - Any failure to resolve — no answer, a non-200, non-JSON, zero or two models, an id with
+    spaces or shell characters — refuses with the reason, in every mode. Never a guess, never
+    the Anthropic fallback; Inference.ts returns an error and spawns nothing.
+  - The only road to Anthropic stays the one that existed: local-with-fallback, no hint, the
+    health check finds nothing listening. A user who wants none sets mode=local-only.
+  - The model cache ignores a future timestamp (clock step, planted file) and a bad id.
+
+SCOPE
+  InferenceProvider.ts (AUTO_MODEL, AutoModelError, pickAutoModel, withAutoModel,
+  resolveAutoModels; decide() takes an injected resolver) and Inference.ts (one resolve
+  before the local leg). Applies after f-inference-provider.
+
+VERIFICATION
+  tests/inference-provider/run.sh: pure (pickAutoModel, withAutoModel, decide table with an
+  injected resolver), real gate script (auto → every tier env; two models / 401 / down under
+  local-only refuse with zero spawns), Inference.ts end to end (auto + down in fallback mode:
+  error, zero spawns), model cache (hit, future ts, bad id, failures uncached).
+  Hunks via `diff -u`, never hand-counted.
+
+--- a/LifeOS/install/LIFEOS/TOOLS/InferenceProvider.ts
++++ b/LifeOS/install/LIFEOS/TOOLS/InferenceProvider.ts
+@@ -13,7 +13,8 @@
+  *                                   # (no mode + base_url set: local-with-fallback)
+  *   base_url=http://host:port       # must speak Anthropic /v1/messages (OpenAI-only servers:
+  *                                   # put a translating proxy in front and point here)
+- *   model=some-model                # default for every tier
++ *   model=some-model                # default for every tier; `auto` = the one model the
++ *                                   # server lists at GET /v1/models (asked at every exec, 30 s cache)
+  *   model_haiku=small-model         # optional per-tier overrides: model_fable/opus/sonnet/haiku
+  *   token_env=LOCAL_LLM_TOKEN       # optional: env var holding the server's key
+  *
+@@ -218,6 +219,90 @@
+   return local.models[tierOf(model) ?? "opus"];
+ }
+ 
++/** `model=auto` (or `model_<tier>=auto`): the model the local server lists at GET /v1/models.
++ * The server's model can change (GLM → Nano on the same port, 2026-12-22) without a name to
++ * edit here; a fixed name then fails every call with "model does not exist". */
++export const AUTO_MODEL = "auto";
++
++/** Why `auto` did not resolve. Always a refusal, never a fallback to Anthropic (Klemen
++ * 2026-12-22: auto must not become a way off the local server); a down server is the mode's
++ * call, made before anyone asks for a model. */
++export class AutoModelError extends Error {}
++
++// The id lands in env vars and argv; anything but a plain name is refused rather than passed on.
++const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
++
++export const usesAuto = (cfg: ProviderConfig): boolean =>
++  !!cfg.local && TIERS.some((t) => cfg.local!.models[t] === AUTO_MODEL);
++
++/** Pure: a /v1/models body → the one model `auto` stands for. */
++export function pickAutoModel(body: unknown, baseUrl: string): string {
++  const data = (body as { data?: unknown } | null)?.data;
++  if (!Array.isArray(data)) {
++    throw new AutoModelError(`${baseUrl}/v1/models gave no model list — set model= in inference.conf`);
++  }
++  const ids = [...new Set(data.map((m) => (m as { id?: unknown } | null)?.id))];
++  if (ids.some((id) => typeof id !== "string" || !MODEL_ID.test(id))) {
++    throw new AutoModelError(`${baseUrl}/v1/models lists an id that is not a plain model name — set model=`);
++  }
++  if (ids.length === 0) throw new AutoModelError(`${baseUrl} serves no model`);
++  if (ids.length > 1) {
++    throw new AutoModelError(`${baseUrl} serves ${ids.length} models (${ids.join(", ")}) — model=auto needs exactly one; set model=<name>`);
++  }
++  return ids[0] as string;
++}
++
++/** Pure: every `auto` tier → `id`; explicit names stay. */
++export function withAutoModel(cfg: ProviderConfig, id: string): ProviderConfig {
++  if (!cfg.local) return cfg;
++  const models = { ...cfg.local.models };
++  for (const t of TIERS) if (models[t] === AUTO_MODEL) models[t] = id;
++  return { ...cfg, local: { ...cfg.local, models } };
++}
++
++/** Resolve `auto` against the server. Without `auto`: the config unchanged, no request.
++ * A resolved id is cached 30 s per base_url in $XDG_RUNTIME_DIR (failures are not). */
++export async function resolveAutoModels(cfg: ProviderConfig, env: Env = process.env, timeoutMs = 3000): Promise<ProviderConfig> {
++  if (!usesAuto(cfg)) return cfg;
++  const local = cfg.local!;
++  const runtime = env.XDG_RUNTIME_DIR;
++  const cacheFile = runtime
++    ? join(runtime, `lifeos-inference-model-${Bun.hash(local.baseUrl).toString(16)}.json`)
++    : undefined;
++  if (cacheFile) {
++    try {
++      const c = JSON.parse(readFileSync(cacheFile, "utf8")) as { id: unknown; ts: number };
++      const age = Date.now() - c.ts;
++      if (age >= 0 && age < HEALTH_TTL_MS && typeof c.id === "string" && MODEL_ID.test(c.id)) return withAutoModel(cfg, c.id);
++    } catch { /* no cache yet */ }
++  }
++  const token = localToken(local, env);
++  let res: Response;
++  try {
++    res = await fetch(`${local.baseUrl}/v1/models`, {
++      headers: { authorization: `Bearer ${token}`, "x-api-key": token },
++      signal: AbortSignal.timeout(timeoutMs),
++    });
++  } catch (e) {
++    throw new AutoModelError(`${local.baseUrl} is not answering (${(e as Error).message})`);
++  }
++  if (!res.ok) {
++    void res.body?.cancel();
++    throw new AutoModelError(`GET ${local.baseUrl}/v1/models returned ${res.status} — set model= in inference.conf`);
++  }
++  let body: unknown;
++  try {
++    body = await res.json();
++  } catch {
++    throw new AutoModelError(`${local.baseUrl}/v1/models did not return JSON — set model= in inference.conf`);
++  }
++  const id = pickAutoModel(body, local.baseUrl);
++  if (cacheFile) {
++    try { writeFileSync(cacheFile, JSON.stringify({ id, ts: Date.now() }), { mode: 0o600 }); } catch { /* best effort */ }
++  }
++  return withAutoModel(cfg, id);
++}
++
+ /** The credential sent to the local server. Never empty (see PLACEHOLDER_TOKEN). */
+ export function localToken(local: LocalProvider, env: Env): string {
+   return (local.tokenEnv && env[local.tokenEnv]) || PLACEHOLDER_TOKEN;
+@@ -331,11 +416,15 @@
+  *                         makes claude fail, which is the point). An anthropic hint refuses.
+  *   local-with-fallback → hint "local" → local env; hint "anthropic" → Anthropic env;
+  *                         no hint → local if healthy, else Anthropic with a notice.
++ * `model=auto` is resolved (injected `resolve`) on every local branch; any failure refuses, in
++ * every mode — it never turns into Anthropic. Only the health check (no hint, fallback mode)
++ * leads there, as before.
+  */
+ export async function decide(
+   env: Env,
+   load: () => ProviderConfig,
+   healthy: (cfg: ProviderConfig, env: Env) => Promise<boolean>,
++  resolve: (cfg: ProviderConfig, env: Env) => Promise<ProviderConfig> = resolveAutoModels,
+ ): Promise<GateDecision> {
+   let cfg: ProviderConfig;
+   try {
+@@ -353,19 +442,29 @@
+   if (cfg.mode === "anthropic-only") return { action: "exec", env: anthropicEnv(clean) };
+   const missing = missingToken(cfg, clean);
+   if (missing && hint !== "anthropic") return { action: "refuse", reason: missing };
+-  if (cfg.mode === "local-only") {
+-    if (hint === "anthropic") return { action: "refuse", reason: "inference mode is local-only — Anthropic is not allowed" };
+-    return { action: "exec", env: localEnv(clean, cfg) };
+-  }
+-  if (hint === "anthropic") return { action: "exec", env: anthropicEnv(clean) };
+-  if (hint === "local") return { action: "exec", env: localEnv(clean, cfg) };
+-  if (await healthy(cfg, clean)) return { action: "exec", env: localEnv(clean, cfg) };
+-  return {
++  const fallback = (): GateDecision => ({
+     action: "exec",
+     env: anthropicEnv(clean),
+     notice: `inference: ${cfg.local!.baseUrl} is not answering — this claude runs on Anthropic (fallback)`,
+     event: "fallback",
++  });
++  const toLocal = async (): Promise<GateDecision> => {
++    let target: ProviderConfig;
++    try {
++      target = await resolve(cfg, clean);
++    } catch (e) {
++      return { action: "refuse", reason: `model=auto: ${(e as Error).message}` };
++    }
++    return { action: "exec", env: localEnv(clean, target) };
+   };
++  if (cfg.mode === "local-only") {
++    if (hint === "anthropic") return { action: "refuse", reason: "inference mode is local-only — Anthropic is not allowed" };
++    return toLocal();
++  }
++  if (hint === "anthropic") return { action: "exec", env: anthropicEnv(clean) };
++  if (hint === "local") return toLocal();
++  if (await healthy(cfg, clean)) return toLocal();
++  return fallback();
+ }
+ 
+ const SAFE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+--- a/LifeOS/install/LIFEOS/TOOLS/Inference.ts
++++ b/LifeOS/install/LIFEOS/TOOLS/Inference.ts
+@@ -51,7 +51,7 @@
+ import { homedir, tmpdir } from "os";
+ import { randomUUID } from "crypto";
+ import { modelForEffort, pinnedModelForEffort, EFFORT_MODEL, UNIFORM_HARNESS_EFFORT, type EffortLevel, type HarnessEffort } from './models';
+-import { ANTHROPIC_ONLY, anthropicEnv, localEnv, localModelFor, missingToken, parseConf, recordProviderEvent, TARGET_HINT, type ProviderConfig } from './InferenceProvider';
++import { ANTHROPIC_ONLY, anthropicEnv, localEnv, localModelFor, missingToken, parseConf, recordProviderEvent, resolveAutoModels, TARGET_HINT, type ProviderConfig } from './InferenceProvider';
+ 
+ /**
+  * Resolve the claude binary explicitly. launchd jobs run with a minimal PATH
+@@ -528,7 +528,18 @@
+     return { success: false, output: '', error: `[Inference] ${missing}`, latencyMs: 0, level: normalizeLevel(options.level) };
+   }
+ 
+-  const local = await inferenceOnTarget(options, provider);
++  // lifeos-nix (f-inference-model-auto): model=auto becomes the model the server lists. A
++  // failure is an error, never the Anthropic fallback below: auto must not be a way off the
++  // local server (Klemen 2026-12-22).
++  let target: ProviderConfig;
++  try {
++    target = await resolveAutoModels(provider, process.env);
++  } catch (e) {
++    const error = `[Inference] model=auto: ${(e as Error).message}`;
++    recordProviderEvent({ event: 'auto-unresolved', error });
++    return { success: false, output: '', error, latencyMs: 0, level: normalizeLevel(options.level) };
++  }
++  const local = await inferenceOnTarget(options, target);
+   if (local.success || provider.mode === 'local-only') return { ...local, provider: 'local' };
+ 
+   console.error(`[Inference] local provider failed (${local.error}); falling back to Anthropic`);
