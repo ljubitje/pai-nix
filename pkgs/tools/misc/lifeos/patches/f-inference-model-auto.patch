@@ -19,11 +19,12 @@ FIX
 FAIL-CLOSED, FALLBACK KEPT (Klemen 2026-12-22: auto never *picks* Anthropic; when the iskre
 die, claude keeps working on Anthropic exactly as it does with an explicit name)
   - auto only ever names a model the local server lists; the request still goes to base_url.
-  - "down" (no answer, timeout incl. a stalled body, 5xx, 408, 429): the mode decides, as for
-    any name — Anthropic with the usual notice under local-with-fallback (gate no-hint path,
+  - "down" (no answer, timeout incl. a stalled body, 502/503/504, an empty model list): the
+    mode decides, as for any name — Anthropic with the usual notice under local-with-fallback (gate no-hint path,
     and Inference.ts's Anthropic leg); an error under local-only and for an explicit local spawn.
-  - "config" (two or zero models, 401/403/404, not JSON, an id with spaces or shell
-    characters): refused in every mode with the reason. Never a guess.
+  - "config" (two models, any other 4xx incl. 429, 500/501, not JSON, an id with spaces or
+    shell characters): refused in every mode with the reason. Never a guess, and a busy or
+    route-less local server is never a reason to leave it (Max, review 4).
   - The model cache ignores a future timestamp (clock step, planted file) and a bad id.
   - History: an intermediate version (5ad9f7b) made auto "local or nothing" on a misread of
     Klemen's concern; it is reverted here.
@@ -36,11 +37,13 @@ SCOPE
 VERIFICATION
   tests/inference-provider/run.sh: pure (pickAutoModel, withAutoModel, decide table with an
   injected resolver), real gate script (auto → every tier env; two models / 401 / down under
-  local-only refuse with zero spawns; fallback mode: down and 503 → Anthropic, 401 refuses),
+  local-only refuse with zero spawns; fallback mode table: 502/503/504, empty list, stalled body → Anthropic; 429/500/501/403/404,
+  HTML → refuse; hint=local + down refuses),
   Inference.ts end to end (auto + down: Anthropic under local-with-fallback, error and zero
   spawns under local-only; failed local leg → one Anthropic retry), model cache (hit, future
   ts, bad id, failures uncached). Mutations: health-path fallback, Inference down→fallback,
-  5xx-as-down — each caught.
+  429/5xx-as-down, empty-as-config, stall-as-config — each caught (the stall fixture first sent
+  no headers and passed by the health timeout; fixed to send headers and a first chunk).
   Hunks via `diff -u`, never hand-counted.
 
 --- a/LifeOS/install/LIFEOS/TOOLS/InferenceProvider.ts
@@ -55,7 +58,7 @@ VERIFICATION
   *   model_haiku=small-model         # optional per-tier overrides: model_fable/opus/sonnet/haiku
   *   token_env=LOCAL_LLM_TOKEN       # optional: env var holding the server's key
   *
-@@ -218,6 +219,104 @@
+@@ -218,6 +219,106 @@
    return local.models[tierOf(model) ?? "opus"];
  }
  
@@ -64,11 +67,12 @@ VERIFICATION
 + * edit here; a fixed name then fails every call with "model does not exist". */
 +export const AUTO_MODEL = "auto";
 +
-+/** Why `auto` did not resolve. `down`: the server is not serving right now (no answer, a
-+ * timeout, 5xx, 408, 429) — the mode decides, exactly as for a down server with an explicit name:
-+ * Anthropic under local-with-fallback, an error under local-only. `config`: the server answered
-+ * but names no single plain model (two, none, 401/403/404, not JSON) — refused in every mode,
-+ * never guessed. `auto` itself only ever names a model the local server lists; it never picks
++/** Why `auto` did not resolve. `down`: nothing is serving behind base_url (no answer, a
++ * timeout, 502/503/504 from a proxy or router whose backends are gone, an empty model list) — the
++ * mode decides, as for a down server with an explicit name: Anthropic under local-with-fallback,
++ * an error under local-only. `config`: anything else (two models, 4xx incl. 429, 500/501, not
++ * JSON, a bad id) — refused in every mode, never guessed and never a reason to leave the local
++ * server (a busy or route-less server is still the local server; Max, review 4). `auto` itself only ever names a model the local server lists; it never picks
 + * Anthropic (Klemen 2026-12-22). */
 +export class AutoModelError extends Error {
 +  constructor(readonly kind: "down" | "config", message: string) {
@@ -76,8 +80,8 @@ VERIFICATION
 +  }
 +}
 +
-+/** Statuses that mean "not serving right now", not "misconfigured". */
-+const DOWN_STATUS = (status: number) => status >= 500 || status === 408 || status === 429;
++/** Statuses that mean "nothing behind this proxy/router", not "misconfigured" or "busy". */
++const DOWN_STATUS = (status: number) => status === 502 || status === 503 || status === 504;
 +
 +// The id lands in env vars and argv; anything but a plain name is refused rather than passed on.
 +const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
@@ -95,7 +99,8 @@ VERIFICATION
 +  if (ids.some((id) => typeof id !== "string" || !MODEL_ID.test(id))) {
 +    throw new AutoModelError("config", `${baseUrl}/v1/models lists an id that is not a plain model name — set model=`);
 +  }
-+  if (ids.length === 0) throw new AutoModelError("config", `${baseUrl} serves no model`);
++  // A router that outlived its workers answers with an empty list: nothing is serving.
++  if (ids.length === 0) throw new AutoModelError("down", `${baseUrl} serves no model right now`);
 +  if (ids.length > 1) {
 +    throw new AutoModelError("config", `${baseUrl} serves ${ids.length} models (${ids.join(", ")}) — model=auto needs exactly one; set model=<name>`);
 +  }
@@ -160,7 +165,7 @@ VERIFICATION
  /** The credential sent to the local server. Never empty (see PLACEHOLDER_TOKEN). */
  export function localToken(local: LocalProvider, env: Env): string {
    return (local.tokenEnv && env[local.tokenEnv]) || PLACEHOLDER_TOKEN;
-@@ -331,11 +430,15 @@
+@@ -331,11 +432,15 @@
   *                         makes claude fail, which is the point). An anthropic hint refuses.
   *   local-with-fallback → hint "local" → local env; hint "anthropic" → Anthropic env;
   *                         no hint → local if healthy, else Anthropic with a notice.
@@ -176,7 +181,7 @@ VERIFICATION
  ): Promise<GateDecision> {
    let cfg: ProviderConfig;
    try {
-@@ -353,19 +456,32 @@
+@@ -353,19 +458,32 @@
    if (cfg.mode === "anthropic-only") return { action: "exec", env: anthropicEnv(clean) };
    const missing = missingToken(cfg, clean);
    if (missing && hint !== "anthropic") return { action: "refuse", reason: missing };

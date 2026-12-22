@@ -179,11 +179,12 @@ test("pickAutoModel: exactly one plain id, everything else refused with a reason
     try { pickAutoModel(body, u); } catch (e) { return e instanceof AutoModelError && e.kind === "config" ? e.message : "wrong error"; }
     return "accepted";
   };
-  expect(refused({ data: [] })).toMatch(/no model/);
   expect(refused({ data: [{ id: "glm" }, { id: "nano" }] })).toMatch(/2 models \(glm, nano\)/);
   expect(refused({ object: "list" })).toMatch(/no model list/);
   expect(refused(null)).toMatch(/no model list/);
   for (const id of ["", "a b", "x$(id)", "-flag", "a\nb", 7, null]) expect(refused({ data: [{ id }] })).toMatch(/plain model name/);
+  // An empty list is a router whose workers are gone: down, not misconfigured.
+  try { pickAutoModel({ data: [] }, u); expect("accepted").toBe("down"); } catch (e) { expect((e as AutoModelError).kind).toBe("down"); }
 });
 
 test("model=auto parses, and withAutoModel fills only the auto tiers", () => {
@@ -240,7 +241,10 @@ const serve = () => Bun.serve({
   port,
   fetch: (req) =>
     new URL(req.url).pathname === "/v1/models"
-      ? (modelsStatus === 200 ? Response.json(modelsBody) : new Response("", { status: modelsStatus }))
+      ? (modelsStatus !== 200 ? new Response("", { status: modelsStatus })
+        : modelsBody === "STALL" ? new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{\"data\":[")); /* headers and a first chunk, then nothing */ } }), { headers: { "content-type": "application/json" } })
+        : modelsBody === "HTML" ? new Response("<html>proxy</html>", { headers: { "content-type": "text/html" } })
+        : Response.json(modelsBody))
       : new Response("nope", { status: 404 }),
 });
 beforeAll(() => { server = serve(); port = server.port; });
@@ -490,6 +494,42 @@ test("gate: model=auto, fallback mode — iskre down or 503: Anthropic with the 
   expect(busy.events).toEqual(["fallback"]);
   expect(unauth.code).toBe(3);
   expect(unauth.spawns.length).toBe(0);
+});
+
+test.each([
+  // what /v1/models answers (health sees an HTTP answer every time), and where auto goes
+  ["502", 502, null, "anthropic"], ["503", 503, null, "anthropic"], ["504", 504, null, "anthropic"],
+  ["empty list", 200, { data: [] }, "anthropic"],
+  ["stalled body", 200, "STALL", "anthropic"],
+  ["429 busy", 429, null, "refuse"], ["500", 500, null, "refuse"], ["501 no route", 501, null, "refuse"],
+  ["403", 403, null, "refuse"], ["404", 404, null, "refuse"],
+  ["HTML", 200, "HTML", "refuse"],
+] as const)("gate: model=auto, fallback mode, /v1/models gives %s → %s", async (_name, status, body, want) => {
+  conf(autoConf("local-with-fallback"));
+  modelsStatus = status;
+  if (body !== null) modelsBody = body;
+  try {
+    const r = await claude();
+    if (want === "refuse") {
+      expect(r.code).toBe(3);
+      expect(r.spawns.length).toBe(0);
+    } else {
+      expect(r.spawns[0].env.ANTHROPIC_BASE_URL).toBeUndefined();
+      expect(r.events).toEqual(["fallback"]);
+    }
+  } finally {
+    modelsStatus = 200;
+    modelsBody = { data: [{ id: "big-local" }] };
+  }
+});
+
+test("gate: model=auto, explicit local spawn with the server down refuses (its parent owns the fallback)", async () => {
+  conf(autoConf("local-with-fallback"));
+  await setUp(false);
+  const r = await claude({ LIFEOS_INFERENCE_TARGET: "local" });
+  await setUp(true);
+  expect(r.code).toBe(3);
+  expect(r.spawns.length).toBe(0);
 });
 
 test("gate: a down server is probed once per cache window, not once per exec", async () => {
