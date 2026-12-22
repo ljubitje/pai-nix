@@ -205,6 +205,8 @@ test.each([
   ["local-with-fallback", undefined, "up", "ok", "local"],
   ["local-with-fallback", undefined, "up", "down", "refuse"],    // auto never becomes Anthropic (Klemen 2026-12-22)
   ["local-with-fallback", undefined, "up", "config", "refuse"],  // a misconfigured server is not "down"
+  ["local-with-fallback", undefined, "down", "down", "refuse"],  // no health fallback under auto
+  ["local-with-fallback", undefined, "down", "ok", "local"],     // auto skips the health check: it asks /v1/models itself
   ["local-with-fallback", "local", "up", "down", "refuse"],      // an explicit local spawn never fails over
   ["local-with-fallback", "anthropic", "up", "config", "anthropic"], // the Anthropic leg never asks
 ] as const)("decide auto %s hint=%s health=%s resolve=%s → %s", async (mode, hint, health, how, want) => {
@@ -472,13 +474,17 @@ test("gate: model=auto refuses two models, a 401, and (local-only) a down server
   expect(gone.spawns.length).toBe(0);
 });
 
-test("gate: model=auto, fallback mode, server down → the mode's own health fallback, unchanged by auto", async () => {
+test("gate: model=auto, fallback mode, server down → refused, never Anthropic (auto = local or nothing)", async () => {
   conf(autoConf("local-with-fallback"));
   await setUp(false);
   const r = await claude();
+  const asked = await claude({ LIFEOS_INFERENCE_TARGET: "anthropic" });
   await setUp(true);
-  expect(r.spawns[0].env.ANTHROPIC_BASE_URL).toBeUndefined();
-  expect(r.events).toEqual(["fallback"]);
+  expect(r.code).toBe(3);
+  expect(r.spawns.length).toBe(0);
+  expect(r.stderr).toMatch(/model=auto: .*not answering/);
+  // An explicit Anthropic request is still honoured: the rule is about auto, not about the user.
+  expect(asked.spawns[0].env.ANTHROPIC_BASE_URL).toBeUndefined();
 });
 
 test("gate: a down server is probed once per cache window, not once per exec", async () => {
@@ -671,6 +677,20 @@ test("inference, model=auto: asks the server, runs on its model", async () => {
     expect(spawns()[0].env.ANTHROPIC_MODEL).toBe("mistral-5-nano");
   } finally {
     modelsBody = { data: [{ id: "big-local" }] };
+  }
+});
+
+test("inference, model=auto, fallback mode, local leg fails: error, every spawn local, no Anthropic leg", async () => {
+  conf(`mode=local-with-fallback\nbase_url=${base()}\nmodel=auto\n`);
+  process.env.FAKE_LOCAL_FAIL = "1";
+  try {
+    const r = await infer("max");
+    expect(r.success).toBe(false);
+    expect(spawns().length).toBeGreaterThan(0);
+    for (const sp of spawns()) expect(sp.env.ANTHROPIC_BASE_URL).toBe(base());
+    expect(events()).not.toContain("fallback");
+  } finally {
+    process.env.FAKE_LOCAL_FAIL = "0";
   }
 });
 
