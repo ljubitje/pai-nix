@@ -176,7 +176,7 @@ test("pickAutoModel: exactly one plain id, everything else refused with a reason
   expect(pickAutoModel({ data: [{ id: "mistral-5-nano" }] }, u)).toBe("mistral-5-nano");
   expect(pickAutoModel({ data: [{ id: "a/b:c" }, { id: "a/b:c" }] }, u)).toBe("a/b:c"); // duplicates are one model
   const refused = (body: unknown) => {
-    try { pickAutoModel(body, u); } catch (e) { return e instanceof AutoModelError ? e.message : "wrong error"; }
+    try { pickAutoModel(body, u); } catch (e) { return e instanceof AutoModelError && e.kind === "config" ? e.message : "wrong error"; }
     return "accepted";
   };
   expect(refused({ data: [] })).toMatch(/no model/);
@@ -195,7 +195,7 @@ test("model=auto parses, and withAutoModel fills only the auto tiers", () => {
 const autoCfg = (mode: string) => () =>
   resolveProviderConfig({ mode, local: { base_url: "http://127.0.0.1:9/", model: "auto" } }) as ProviderConfig;
 const served = (id: string) => async (c: ProviderConfig) => withAutoModel(c, id);
-const failing = (why: string) => async (): Promise<ProviderConfig> => { throw new AutoModelError(`fake ${why}`); };
+const failing = (kind: "down" | "config") => async (): Promise<ProviderConfig> => { throw new AutoModelError(kind, `fake ${kind}`); };
 
 test.each([
   // mode, hint, health, resolve, want
@@ -203,10 +203,9 @@ test.each([
   ["local-only", undefined, "down", "down", "refuse"],      // local-only never fails over
   ["local-only", undefined, "up", "config", "refuse"],
   ["local-with-fallback", undefined, "up", "ok", "local"],
-  ["local-with-fallback", undefined, "up", "down", "refuse"],    // auto never becomes Anthropic (Klemen 2026-12-22)
+  ["local-with-fallback", undefined, "up", "down", "anthropic"], // iskre gone between health and resolve: the mode's fallback
   ["local-with-fallback", undefined, "up", "config", "refuse"],  // a misconfigured server is not "down"
-  ["local-with-fallback", undefined, "down", "down", "refuse"],  // no health fallback under auto
-  ["local-with-fallback", undefined, "down", "ok", "local"],     // auto skips the health check: it asks /v1/models itself
+  ["local-with-fallback", undefined, "down", "down", "anthropic"], // iskre down: Anthropic, as with any name (Klemen 2026-12-22)
   ["local-with-fallback", "local", "up", "down", "refuse"],      // an explicit local spawn never fails over
   ["local-with-fallback", "anthropic", "up", "config", "anthropic"], // the Anthropic leg never asks
 ] as const)("decide auto %s hint=%s health=%s resolve=%s → %s", async (mode, hint, health, how, want) => {
@@ -220,6 +219,7 @@ test.each([
     }
   }
   if (d.action === "refuse") expect(d.reason).toMatch(/^model=auto: fake/);
+  if (got === "anthropic" && hint === undefined && d.action === "exec") expect(d.event).toBe("fallback");
 });
 
 test("decide: an explicit model name never asks the server for its models", async () => {
@@ -474,17 +474,22 @@ test("gate: model=auto refuses two models, a 401, and (local-only) a down server
   expect(gone.spawns.length).toBe(0);
 });
 
-test("gate: model=auto, fallback mode, server down → refused, never Anthropic (auto = local or nothing)", async () => {
+test("gate: model=auto, fallback mode — iskre down or 503: Anthropic with the notice; a 401 still refuses", async () => {
   conf(autoConf("local-with-fallback"));
   await setUp(false);
-  const r = await claude();
-  const asked = await claude({ LIFEOS_INFERENCE_TARGET: "anthropic" });
+  const gone = await claude();
   await setUp(true);
-  expect(r.code).toBe(3);
-  expect(r.spawns.length).toBe(0);
-  expect(r.stderr).toMatch(/model=auto: .*not answering/);
-  // An explicit Anthropic request is still honoured: the rule is about auto, not about the user.
-  expect(asked.spawns[0].env.ANTHROPIC_BASE_URL).toBeUndefined();
+  expect(gone.spawns[0].env.ANTHROPIC_BASE_URL).toBeUndefined();
+  expect(gone.events).toEqual(["fallback"]);
+  modelsStatus = 503;                 // up for the health check, not serving: down
+  const busy = await claude();
+  modelsStatus = 401;                 // a credential problem is not "down"
+  const unauth = await claude();
+  modelsStatus = 200;
+  expect(busy.spawns[0].env.ANTHROPIC_BASE_URL).toBeUndefined();
+  expect(busy.events).toEqual(["fallback"]);
+  expect(unauth.code).toBe(3);
+  expect(unauth.spawns.length).toBe(0);
 });
 
 test("gate: a down server is probed once per cache window, not once per exec", async () => {
@@ -680,29 +685,37 @@ test("inference, model=auto: asks the server, runs on its model", async () => {
   }
 });
 
-test("inference, model=auto, fallback mode, local leg fails: error, every spawn local, no Anthropic leg", async () => {
+test("inference, model=auto, fallback mode, local leg fails: one Anthropic retry, as with any name", async () => {
   conf(`mode=local-with-fallback\nbase_url=${base()}\nmodel=auto\n`);
   process.env.FAKE_LOCAL_FAIL = "1";
   try {
-    const r = await infer("max");
-    expect(r.success).toBe(false);
-    expect(spawns().length).toBeGreaterThan(0);
-    for (const sp of spawns()) expect(sp.env.ANTHROPIC_BASE_URL).toBe(base());
-    expect(events()).not.toContain("fallback");
+    const r = await infer();
+    expect(r.provider).toBe("anthropic");
+    expect(spawns().length).toBe(2);
+    expect(spawns()[0].env.ANTHROPIC_BASE_URL).toBe(base());
+    expect(spawns()[0].model).toBe("big-local");
+    expect(spawns()[1].env.ANTHROPIC_BASE_URL).toBeUndefined();
   } finally {
     process.env.FAKE_LOCAL_FAIL = "0";
   }
 });
 
-test("inference, model=auto, fallback mode, server down: error, zero spawns, never Anthropic", async () => {
+test("inference, model=auto, iskre down: Anthropic under local-with-fallback, an error with zero spawns under local-only", async () => {
   conf(`mode=local-with-fallback\nbase_url=${base()}\nmodel=auto\n`);
   await setUp(false);
-  const r = await infer();
+  const fb = await infer();
+  const fbSpawns = spawns();
+  conf(`mode=local-only\nbase_url=${base()}\nmodel=auto\n`);
+  const lo = await infer();
+  const loSpawns = spawns();
   await setUp(true);
-  expect(r.success).toBe(false);
-  expect(r.error).toMatch(/model=auto: .*not answering/);
-  expect(spawns().length).toBe(0);
-  expect(events()).toEqual(["auto-unresolved"]);
+  expect(fb.provider).toBe("anthropic");
+  expect(fb.fallbackFrom).toMatch(/model=auto: .*not answering/);
+  expect(fbSpawns.length).toBe(1);
+  expect(fbSpawns[0].env.ANTHROPIC_BASE_URL).toBeUndefined();
+  expect(lo.success).toBe(false);
+  expect(lo.error).toMatch(/model=auto: .*not answering/);
+  expect(loSpawns.length).toBe(0);
 });
 
 test("model cache: a fresh hit is used, a future timestamp or a bad id is not, failures are not cached", async () => {
