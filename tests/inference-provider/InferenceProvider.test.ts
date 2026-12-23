@@ -109,6 +109,17 @@ test("local env points claude at the server, sets a credential, drops the API ke
   expect(localEnv({}, resolveProviderConfig(LOCAL)).ANTHROPIC_AUTH_TOKEN).toBe("lifeos-local-no-auth");
 });
 
+test("model_classifier: parsed, set only on the local target, stripped on the Anthropic path", () => {
+  const cfg = parseConf("mode=local-with-fallback\nbase_url=http://127.0.0.1:9\nmodel=auto\nmodel_classifier=nano-klasifikator\n");
+  expect(cfg.local!.classifierModel).toBe("nano-klasifikator");
+  const env = localEnv({}, withAutoModel(cfg, "nano"));
+  expect(env.CLAUDE_CODE_AUTO_MODE_MODEL).toBe("nano-klasifikator");
+  expect(env.ANTHROPIC_MODEL).toBe("nano");
+  expect(anthropicEnv(env).CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined();
+  expect(localEnv({}, resolveProviderConfig(LOCAL)).CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined(); // unset: Claude Code's own pick
+  expect(() => parseConf("mode=local-only\nbase_url=http://h:1\nmodel=m\nmodel_classifier=auto\n")).toThrow(/model_classifier/);
+});
+
 test("local-only adds the static privacy switches", () => {
   const env = localEnv({}, resolveProviderConfig({ ...LOCAL, mode: "local-only" }));
   expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
@@ -439,6 +450,18 @@ test("gate: a server that answers /v1/models with 404 or 401 is up (the contract
 });
 
 const autoConf = (mode: string) => `mode=${mode}\nbase_url=${base()}\nmodel=auto\n`;
+
+test("gate: model_classifier reaches the local spawn as CLAUDE_CODE_AUTO_MODE_MODEL, never the fallback spawn", async () => {
+  conf(`mode=local-with-fallback\nbase_url=${base()}\nmodel=big-local\nmodel_classifier=big-local-klasifikator\n`);
+  const up = await claude();
+  expect(up.code).toBe(0);
+  expect(up.spawns[0].env.CLAUDE_CODE_AUTO_MODE_MODEL).toBe("big-local-klasifikator");
+  await setUp(false);
+  const down = await claude();
+  await setUp(true);
+  expect(down.spawns[0].env.ANTHROPIC_BASE_URL).toBeUndefined();
+  expect(down.spawns[0].env.CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined();
+});
 
 test("gate: model=auto takes the model the server lists, for every tier", async () => {
   conf(autoConf("local-only"));

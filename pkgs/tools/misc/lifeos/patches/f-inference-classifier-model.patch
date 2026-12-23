@@ -1,0 +1,94 @@
+lifeos-nix patch f-inference-classifier-model — model_classifier: the auto-mode classifier's model on the local target
+
+PROBLEM
+  Under a local provider Claude Code's auto-mode classifier runs on the sonnet-tier model, i.e. the local
+  reasoning model, with no effort (model default high). On the iskre: ~31k-token prompt, 82–115 s of
+  reasoning; Claude Code cuts a classifier stage at 70 s and denies the action (Klemen's debug probe,
+  2026-12-22). Same prompt at effort low: 15–17 s. The classifier must stay local (Klemen: "če smo local,
+  ne gremo via anthropic").
+
+FIX
+  Optional inference.conf key `model_classifier=<name>` → CLAUDE_CODE_AUTO_MODE_MODEL (Claude Code ≥ 2.1.302)
+  on the local target only; in LOCAL_KEYS, so the Anthropic path strips it. The local server serves a
+  cheaper variant under that name (iskre: alias `mistral-5-nano-klasifikator` = same model at effort low).
+  `auto` is refused for it (it must name the alias). The claude-code wrapper learns the key.
+
+VERIFICATION
+  tests/inference-provider/run.sh: parse, local env only, stripped on Anthropic, unset = no variable,
+  `auto` refused; real gate: local spawn carries it, fallback spawn does not. Hunks via `diff -u`.
+
+--- a/LifeOS/install/LIFEOS/TOOLS/InferenceProvider.ts
++++ b/LifeOS/install/LIFEOS/TOOLS/InferenceProvider.ts
+@@ -16,6 +16,7 @@
+  *   model=some-model                # default for every tier; `auto` = the one model the
+  *                                   # server lists at GET /v1/models (asked at every exec, 30 s cache)
+  *   model_haiku=small-model         # optional per-tier overrides: model_fable/opus/sonnet/haiku
++ *   model_classifier=fast-alias     # optional: the auto-mode classifier's model (CLAUDE_CODE_AUTO_MODE_MODEL)
+  *   token_env=LOCAL_LLM_TOKEN       # optional: env var holding the server's key
+  *
+  * Why its own file and this format (Klemen 2026-10-07): the claude wrapper reads `mode`
+@@ -64,7 +65,7 @@
+   "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL",
+   "ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+   "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+-  "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
++  "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL",
+   // Cloud-provider routing outranks ANTHROPIC_BASE_URL; it is switched off on the local target.
+   "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+   "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL",
+@@ -80,6 +81,9 @@
+   /** Resolved model per tier — every tier is filled (default `model` or override). */
+   models: Record<Tier, string>;
+   tokenEnv?: string;
++  /** Model for Claude Code's auto-mode classifier (f-inference-classifier-model). Unset: Claude Code picks
++   * the sonnet-tier model, i.e. the local default. A local server can serve a cheaper variant under this name. */
++  classifierModel?: string;
+ }
+ 
+ export interface ProviderConfig {
+@@ -116,7 +120,7 @@
+   if (!l || typeof l !== "object") {
+     throw new Error(`mode=${mode} needs base_url= and model= in ${where}`);
+   }
+-  rejectUnknown(l, ["base_url", "model", "models", "token_env"], "local settings", where);
++  rejectUnknown(l, ["base_url", "model", "models", "token_env", "classifier_model"], "local settings", where);
+   let url: URL;
+   try {
+     url = new URL(String(l.base_url));
+@@ -149,12 +153,18 @@
+   if (typeof l.token_env === "string" && l.token_env.startsWith("ANTHROPIC_")) {
+     throw new Error(`token_env must not be an ANTHROPIC_* variable in ${where}`);
+   }
+-  const local = { baseUrl: `${url.origin}${url.pathname}`.replace(/\/+$/, ""), models, tokenEnv: l.token_env };
++  if (l.classifier_model !== undefined && (typeof l.classifier_model !== "string" || !l.classifier_model || l.classifier_model === AUTO_MODEL)) {
++    throw new Error(`model_classifier must be a model name (not auto) in ${where}`);
++  }
++  const local = {
++    baseUrl: `${url.origin}${url.pathname}`.replace(/\/+$/, ""), models, tokenEnv: l.token_env,
++    ...(l.classifier_model !== undefined ? { classifierModel: l.classifier_model as string } : {}),
++  };
+   // A validated local table under anthropic-only is kept out of the result on purpose.
+   return mode === "anthropic-only" ? ANTHROPIC_ONLY : { mode, local };
+ }
+ 
+-const CONF_KEYS = ["mode", "base_url", "model", "model_fable", "model_opus", "model_sonnet", "model_haiku", "token_env"];
++const CONF_KEYS = ["mode", "base_url", "model", "model_fable", "model_opus", "model_sonnet", "model_haiku", "token_env", "model_classifier"];
+ // ASCII classes only, matching the wrapper's [[:space:]] under LC_ALL=C (JS \s and . would
+ // also treat NBSP, U+FEFF, U+2028 as space or line end, and the two would disagree; review 8).
+ const SPACE = " \t\n\v\f\r";
+@@ -191,6 +201,7 @@
+       ...(kv.model !== undefined ? { model: kv.model } : {}),
+       ...(Object.keys(models).length ? { models } : {}),
+       ...(kv.token_env !== undefined ? { token_env: kv.token_env } : {}),
++      ...(kv.model_classifier !== undefined ? { classifier_model: kv.model_classifier } : {}),
+     } } : {}),
+   }, where);
+ }
+@@ -351,6 +362,7 @@
+   env.ANTHROPIC_DEFAULT_HAIKU_MODEL = local.models.haiku;
+   env.ANTHROPIC_SMALL_FAST_MODEL = local.models.haiku;
+   env.CLAUDE_CODE_SUBAGENT_MODEL = local.models.opus;
++  if (local.classifierModel) env.CLAUDE_CODE_AUTO_MODE_MODEL = local.classifierModel;
+   env[APPLIED_MARKER] = "1";
+   if (cfg.mode === "local-only") {
+     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";

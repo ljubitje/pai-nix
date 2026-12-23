@@ -29,7 +29,7 @@ parse_conf() {
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
     [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
-    [[ $line =~ ^(mode|base_url|model|model_fable|model_opus|model_sonnet|model_haiku|token_env)=[^[:space:]]+$ ]] \
+    [[ $line =~ ^(mode|base_url|model|model_fable|model_opus|model_sonnet|model_haiku|token_env|model_classifier)=[^[:space:]]+$ ]] \
       || refuse "$f:$n: every line must be a comment or key=value with a known key (no spaces, no quotes)"
     key="${BASH_REMATCH[1]}"
     [ -z "${seen[$key]:-}" ] || refuse "$f:$n: $key given twice"
@@ -39,7 +39,7 @@ parse_conf() {
     [ "$key" = mode ] && conf_mode="${line#mode=}"
   done <<< "$conf_text"
   conf_settings=""
-  for key in mode base_url model model_fable model_opus model_sonnet model_haiku token_env; do
+  for key in mode base_url model model_fable model_opus model_sonnet model_haiku token_env model_classifier; do
     [ -n "${seen[$key]:-}" ] && conf_settings+="$key=${seen[$key]}"$'\n'
   done
   case "$conf_mode" in

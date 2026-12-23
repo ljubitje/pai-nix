@@ -34,7 +34,7 @@ import { appendFileSync } from "node:fs";
 const a = process.argv.slice(2);
 const i = a.indexOf("--model");
 const model = i >= 0 ? a[i + 1] : process.env.ANTHROPIC_MODEL ?? "default";
-const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(ANTHROPIC_|CLAUDE_CODE_DISABLE|LIFEOS_INFERENCE|ENABLE_CLAUDEAI)/.test(k)));
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(ANTHROPIC_|CLAUDE_CODE_DISABLE|LIFEOS_INFERENCE|ENABLE_CLAUDEAI|CLAUDE_CODE_AUTO_MODE_MODEL)/.test(k)));
 appendFileSync(process.env.SPAWNS_FILE!, JSON.stringify({ model, env }) + "\n");
 if (a.includes("--print")) await Bun.stdin.text();
 if (!process.env.ANTHROPIC_BASE_URL && process.env.FAKE_ANTHROPIC_SLEEP_MS) await Bun.sleep(Number(process.env.FAKE_ANTHROPIC_SLEEP_MS));

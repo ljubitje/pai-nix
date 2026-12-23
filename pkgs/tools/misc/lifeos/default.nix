@@ -96,6 +96,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     ./patches/f-mergesettings-hooks-overlay.patch # f-mergesettings-hooks-overlay: compose LIFEOS/USER/CONFIG/hooks.user.json over official hooks.json (our hooks leave the official file → syncs cleanly, no B∩C)
     ./patches/f-inference-provider.patch # f-inference-provider: LIFEOS/USER/CONFIG/inference.conf (mode=anthropic-only | local-with-fallback | local-only + local server); the claude-code wrapper reads the mode exactly and routes every exec (anthropic-only = upstream path, no bun); OAuth never sent to the local server
     ./patches/f-inference-model-auto.patch # f-inference-model-auto: model=auto = the one model the local server lists at /v1/models (gate + Inference.ts); an ambiguous answer refuses, no answer = down
+    ./patches/f-inference-classifier-model.patch # f-inference-classifier-model: optional model_classifier= in inference.conf → CLAUDE_CODE_AUTO_MODE_MODEL on the local target only (fast local classifier alias)
     ./patches/f-siri-retire.patch # f-siri-retire: Pulse no longer loads the Siri endpoint (tunnel-exposed; Agent SDK bypasses the claude gate)
   ];
 
